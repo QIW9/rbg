@@ -57,6 +57,9 @@ func (v *RoleBasedGroupSetValidator) ValidateCreate(ctx context.Context, obj run
 	if err := validateGroupSetRolloutStrategy(&rbgs.Spec); err != nil {
 		allErrs = append(allErrs, err)
 	}
+	if err := ValidateGroupTemplateRollingUpdate(rbgs); err != nil {
+		allErrs = append(allErrs, err)
+	}
 	if err := validateGroupSetScalingAdapters(nil, rbgs.Spec.GroupTemplate.Spec.Roles); err != nil {
 		allErrs = append(allErrs, err)
 	}
@@ -116,6 +119,9 @@ func (v *RoleBasedGroupSetValidator) ValidateUpdate(ctx context.Context, oldObj,
 	}
 	var warnings admission.Warnings
 	if rbgs.DeletionTimestamp == nil {
+		if err := validateRollingUpdates("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles, oldRBGS.Spec.GroupTemplate.Spec.Roles); err != nil {
+			allErrs = append(allErrs, err)
+		}
 		if submittedThroughV1alpha2(ctx) {
 			if err := validateNoNewPatternlessRoles("spec.groupTemplate.spec.roles", rbgs.Spec.GroupTemplate.Spec.Roles, oldRBGS.Spec.GroupTemplate.Spec.Roles); err != nil {
 				allErrs = append(allErrs, err)

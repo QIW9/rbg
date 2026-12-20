@@ -441,6 +441,68 @@ func TestRoleBasedGroupSetValidator_PartitionAboveReplicasIsAdmitted(t *testing.
 	require.ErrorContains(t, err, "partition: invalid value")
 }
 
+func TestRoleBasedGroupSetValidator_TemplateRollingUpdate(t *testing.T) {
+	ctx := context.Background()
+	validator := &RoleBasedGroupSetValidator{}
+	base := rbgSetWithRoles(patternedRole("api"), patternedRole("worker"))
+	const path = "spec.groupTemplate.spec.roles[1].rolloutStrategy.rollingUpdate"
+	for _, tc := range []struct {
+		name string
+		ru   RollingUpdate
+		want string
+	}{
+		{"partition", RollingUpdate{Partition: ptr.To(intstr.FromInt(1))}, ".partition: 1 must be less than replicas 1"},
+		{"rounded partition", RollingUpdate{Partition: ptr.To(intstr.FromString("1%"))}, ".partition:"},
+		{"zero budget", RollingUpdate{MaxUnavailable: ptr.To(intstr.FromString("0%"))}, ": maxSurge and maxUnavailable cannot both be 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := base.DeepCopy()
+			role := &set.Spec.GroupTemplate.Spec.Roles[1]
+			role.RolloutStrategy = &RolloutStrategy{Type: RollingUpdateStrategyType, RollingUpdate: &tc.ru}
+			_, err := validator.ValidateCreate(ctx, set)
+			require.ErrorContains(t, err, path+tc.want)
+			_, err = validator.ValidateUpdate(ctx, base, set)
+			require.ErrorContains(t, err, path+tc.want)
+
+			role.Replicas = ptr.To(int32(0))
+			_, err = validator.ValidateCreate(ctx, set)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestRoleBasedGroupSetValidator_StoredTemplateRollingUpdate(t *testing.T) {
+	ctx := context.Background()
+	validator := &RoleBasedGroupSetValidator{}
+	old := rbgSetWithRoles(patternedRole("api"), patternedRole("worker"))
+	old.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy = &RolloutStrategy{
+		Type:          RollingUpdateStrategyType,
+		RollingUpdate: &RollingUpdate{Partition: ptr.To(intstr.FromInt(1)), MaxUnavailable: ptr.To(intstr.FromInt(0))},
+	}
+	updated := old.DeepCopy()
+	updated.Labels = map[string]string{"team": "serving"}
+	_, err := validator.ValidateUpdate(ctx, old, updated)
+	require.NoError(t, err)
+
+	roles := updated.Spec.GroupTemplate.Spec.Roles
+	roles[0].RolloutStrategy.RollingUpdate.MaxUnavailable = nil
+	roles[0], roles[1] = roles[1], roles[0]
+	_, err = validator.ValidateUpdate(ctx, old, updated)
+	require.NoError(t, err, "reordering must not block partial repair")
+
+	roles[1].RolloutStrategy.RollingUpdate.Partition = ptr.To(intstr.FromInt(2))
+	_, err = validator.ValidateUpdate(ctx, old, updated)
+	require.ErrorContains(t, err, "partition: 2 must be less than replicas 1")
+
+	replaced := old.DeepCopy()
+	replaced.Spec.GroupTemplate.Spec.Roles[0].Name = "new-role"
+	_, err = validator.ValidateUpdate(ctx, old, replaced)
+	require.ErrorContains(t, err, "partition: 1 must be less than replicas 1")
+	replaced.DeletionTimestamp = ptr.To(metav1.Now())
+	_, err = validator.ValidateUpdate(ctx, old, replaced)
+	require.NoError(t, err)
+}
+
 func TestRoleBasedGroupSetDefaulter_RolloutStrategy(t *testing.T) {
 	tests := []struct {
 		name     string

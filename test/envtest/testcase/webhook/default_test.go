@@ -99,6 +99,34 @@ var _ = Describe("Mutating webhook defaulters", func() {
 	})
 
 	Context("RoleBasedGroupSet", func() {
+		DescribeTable("rejects a template role partition equal to the role's replicas",
+			func(update bool) {
+				set := &workloadsv1alpha2.RoleBasedGroupSet{
+					ObjectMeta: metav1.ObjectMeta{Name: "role-partition", Namespace: testNs},
+					Spec: workloadsv1alpha2.RoleBasedGroupSetSpec{
+						Replicas: ptr.To(int32(3)),
+						GroupTemplate: workloadsv1alpha2.RoleBasedGroupTemplateSpec{
+							Spec: buildRBG("unused", testNs, workloadsv1alpha2.RecreatePodUpdateStrategyType).Spec,
+						},
+						RolloutStrategy: &workloadsv1alpha2.GroupSetRolloutStrategy{Type: workloadsv1alpha2.RecreateStrategyType},
+					},
+				}
+				if update {
+					Expect(testutil.K8sClient.Create(testutil.Ctx, set)).To(Succeed())
+				}
+				set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy.RollingUpdate.Partition = ptr.To(intstr.FromInt(1))
+				var err error
+				if update {
+					err = testutil.K8sClient.Update(testutil.Ctx, set)
+				} else {
+					err = testutil.K8sClient.Create(testutil.Ctx, set)
+				}
+				Expect(err).To(MatchError(ContainSubstring("spec.groupTemplate.spec.roles[0].rolloutStrategy.rollingUpdate.partition")))
+			},
+			Entry("on create", false),
+			Entry("on update", true),
+		)
+
 		DescribeTable("validates rollout budgets on create and update through admission",
 			func(strategy workloadsv1alpha2.GroupUpdateStrategyType, unavailable, surge intstr.IntOrString, wantErr string) {
 				set := &workloadsv1alpha2.RoleBasedGroupSet{

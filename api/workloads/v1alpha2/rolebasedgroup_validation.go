@@ -47,15 +47,37 @@ func ValidateRoleBasedGroupName(rbg *RoleBasedGroup) error {
 //   - maxSurge and maxUnavailable cannot both resolve to 0 (would block any rollout progress).
 //   - partition must be strictly less than replicas (otherwise no replica would ever be updated).
 func ValidateRollingUpdate(rbg *RoleBasedGroup) error {
-	var allErrs []error
+	return validateRollingUpdates("spec.roles", rbg.Spec.Roles, nil)
+}
 
-	for i := range rbg.Spec.Roles {
-		role := &rbg.Spec.Roles[i]
-		if role.RolloutStrategy == nil || role.RolloutStrategy.RollingUpdate == nil || role.Replicas == nil || *role.Replicas == 0 {
+// ValidateGroupTemplateRollingUpdate checks the role policies a child RBG would inherit.
+func ValidateGroupTemplateRollingUpdate(set *RoleBasedGroupSet) error {
+	return validateRollingUpdates("spec.groupTemplate.spec.roles", set.Spec.GroupTemplate.Spec.Roles, nil)
+}
+
+func validateRollingUpdates(fieldPath string, roles, oldRoles []RoleSpec) error {
+	oldByName := make(map[string]*RoleSpec, len(oldRoles))
+	for i := range oldRoles {
+		oldByName[oldRoles[i].Name] = &oldRoles[i]
+	}
+	var allErrs []error
+	for i := range roles {
+		role := &roles[i]
+		errs := validateRoleRollingUpdate(fieldPath, i, role)
+		if len(errs) == 0 {
 			continue
 		}
-		if err := validateRoleRollingUpdate(i, role.RolloutStrategy.RollingUpdate, *role.Replicas); err != nil {
-			allErrs = append(allErrs, err...)
+		// Compare the same role at the new index so reordering and partial repairs stay writable.
+		oldViolations := make(map[string]bool)
+		if old := oldByName[role.Name]; old != nil {
+			for _, err := range validateRoleRollingUpdate(fieldPath, i, old) {
+				oldViolations[err.Error()] = true
+			}
+		}
+		for _, err := range errs {
+			if !oldViolations[err.Error()] {
+				allErrs = append(allErrs, err)
+			}
 		}
 	}
 	return utilerrors.NewAggregate(allErrs)
@@ -169,29 +191,31 @@ func appendCycle(path []string, roleName string) []string {
 	return append(append([]string{}, path...), roleName)
 }
 
-func validateRoleRollingUpdate(index int, ru *RollingUpdate, replicas int32) []error {
+func validateRoleRollingUpdate(fieldPath string, index int, role *RoleSpec) []error {
+	if role.RolloutStrategy == nil || role.RolloutStrategy.RollingUpdate == nil || role.Replicas == nil || *role.Replicas == 0 {
+		return nil
+	}
+	ru, replicas := role.RolloutStrategy.RollingUpdate, *role.Replicas
+	path := fmt.Sprintf("%s[%d].rolloutStrategy.rollingUpdate", fieldPath, index)
 	var errs []error
 
 	maxSurge, surgeErr := scaledIntOrPercent(ru.MaxSurge, replicas, true, 0)
 	if surgeErr != nil {
 		errs = append(errs, fmt.Errorf(
-			"spec.roles[%d].rolloutStrategy.rollingUpdate.maxSurge: invalid value %q",
-			index, ru.MaxSurge.String(),
+			"%s.maxSurge: invalid value %q", path, ru.MaxSurge.String(),
 		))
 	}
 
 	maxUnavailable, unavailErr := scaledIntOrPercent(ru.MaxUnavailable, replicas, true, 1)
 	if unavailErr != nil {
 		errs = append(errs, fmt.Errorf(
-			"spec.roles[%d].rolloutStrategy.rollingUpdate.maxUnavailable: invalid value %q",
-			index, ru.MaxUnavailable.String(),
+			"%s.maxUnavailable: invalid value %q", path, ru.MaxUnavailable.String(),
 		))
 	}
 
 	if surgeErr == nil && unavailErr == nil && maxSurge == 0 && maxUnavailable == 0 {
 		errs = append(errs, fmt.Errorf(
-			"spec.roles[%d].rolloutStrategy.rollingUpdate: maxSurge and maxUnavailable cannot both be 0",
-			index,
+			"%s: maxSurge and maxUnavailable cannot both be 0", path,
 		))
 	}
 
@@ -199,11 +223,10 @@ func validateRoleRollingUpdate(index int, ru *RollingUpdate, replicas int32) []e
 		partition, err := intstr.GetScaledValueFromIntOrPercent(ru.Partition, int(replicas), true)
 		if err != nil {
 			errs = append(errs, fmt.Errorf(
-				"spec.roles[%d].rolloutStrategy.rollingUpdate.partition: invalid value %q",
-				index, ru.Partition.String(),
+				"%s.partition: invalid value %q", path, ru.Partition.String(),
 			))
 		} else if int32(partition) >= replicas {
-			errs = append(errs, partitionNotBelowReplicasError(index, ru.Partition, partition, replicas))
+			errs = append(errs, partitionNotBelowReplicasError(path, ru.Partition, partition, replicas))
 		}
 	}
 
@@ -213,20 +236,20 @@ func validateRoleRollingUpdate(index int, ru *RollingUpdate, replicas int32) []e
 // partitionNotBelowReplicasError reports a role partition that resolves to replicas or more.
 // A percentage is rounded up, so the message names the input, what it resolved to, and the
 // largest percentage the role's replicas accept; paused is the way to hold every replica.
-func partitionNotBelowReplicasError(index int, input *intstr.IntOrString, partition int, replicas int32) error {
+func partitionNotBelowReplicasError(path string, input *intstr.IntOrString, partition int, replicas int32) error {
 	if input.Type == intstr.String {
 		maxPercent := int64(100) * int64(replicas-1) / int64(replicas)
 		return fmt.Errorf(
-			"spec.roles[%d].rolloutStrategy.rollingUpdate.partition: %q of %d replicas rounds up to %d, "+
+			"%s.partition: %q of %d replicas rounds up to %d, "+
 				"which must be less than replicas %d; use at most %d%% or an absolute partition below %d, "+
 				"or set paused: true to hold the whole rollout",
-			index, input.StrVal, replicas, partition, replicas, maxPercent, replicas,
+			path, input.StrVal, replicas, partition, replicas, maxPercent, replicas,
 		)
 	}
 	return fmt.Errorf(
-		"spec.roles[%d].rolloutStrategy.rollingUpdate.partition: %d must be less than replicas %d; "+
+		"%s.partition: %d must be less than replicas %d; "+
 			"set paused: true to hold the whole rollout",
-		index, partition, replicas,
+		path, partition, replicas,
 	)
 }
 

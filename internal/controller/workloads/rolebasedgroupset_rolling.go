@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -272,16 +273,25 @@ func (r *RoleBasedGroupSetReconciler) reconcileRollingGroupSet(ctx context.Conte
 		delete(set.Annotations, groupSetReplicasAnnotation)
 	}
 
+	// A stored template can predate admission. Never delete a serving group for
+	// a replacement that child admission will reject. Scaling to zero needs no replacement.
+	var templateErr error
+	if !limits.inPlaceUpdate && *set.Spec.Replicas > 0 {
+		templateErr = workloadsv1alpha2.ValidateGroupTemplateRollingUpdate(set)
+	}
 	// Persist the old template reference before deleting the last child that carries it.
-	if err := r.updateRollingGroupSetStatus(ctx, set, children, current, update, limits); err != nil {
+	if err := r.updateRollingGroupSetStatus(ctx, set, children, current, update, limits, templateErr); err != nil {
 		return ctrl.Result{}, err
+	}
+	if templateErr != nil {
+		return ctrl.Result{}, r.pruneGroupSetRevisions(ctx, set, children)
 	}
 	changed, reconcileErr := r.syncRollingGroupSet(ctx, set, children, current, update, limits)
 	children, err = r.listRollingGroupSetChildren(ctx, set)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.updateRollingGroupSetStatus(ctx, set, children, current, update, limits); err != nil {
+	if err := r.updateRollingGroupSetStatus(ctx, set, children, current, update, limits, nil); err != nil {
 		return ctrl.Result{}, err
 	}
 	if reconcileErr != nil {
@@ -730,7 +740,7 @@ func (r *RoleBasedGroupSetReconciler) groupSetPartitionReady(
 
 func (r *RoleBasedGroupSetReconciler) updateRollingGroupSetStatus(
 	ctx context.Context, set *workloadsv1alpha2.RoleBasedGroupSet, children *workloadsv1alpha2.RoleBasedGroupList,
-	current, update *groupSetRevision, limits groupSetRolloutLimits,
+	current, update *groupSetRevision, limits groupSetRolloutLimits, templateErr error,
 ) error {
 	status := *set.Status.DeepCopy()
 	status.ObservedGeneration = set.Generation
@@ -783,6 +793,10 @@ func (r *RoleBasedGroupSetReconciler) updateRollingGroupSetStatus(
 	previous := meta.FindStatusCondition(set.Status.Conditions, rolling.Type)
 	sameTemplate := set.Status.UpdateRevision == update.name
 	switch {
+	case templateErr != nil:
+		rolling.Status = metav1.ConditionFalse
+		rolling.Reason = "InvalidGroupTemplate"
+		rolling.Message = boundConditionMessage(templateErr.Error())
 	case complete:
 		status.CurrentRevision = update.name
 		rolling.Status = metav1.ConditionFalse
@@ -818,10 +832,22 @@ func (r *RoleBasedGroupSetReconciler) updateRollingGroupSetStatus(
 	}); err != nil {
 		return err
 	}
+	if templateErr != nil {
+		r.recordInvalidGroupTemplate(set, previous, rolling)
+	}
 	set.Status = status
 	current.name = status.CurrentRevision
 	if current.name == update.name {
 		current.template = update.template
 	}
 	return nil
+}
+
+func (r *RoleBasedGroupSetReconciler) recordInvalidGroupTemplate(
+	set *workloadsv1alpha2.RoleBasedGroupSet, previous *metav1.Condition, rolling metav1.Condition,
+) {
+	if r.recorder == nil || (previous != nil && previous.Reason == rolling.Reason && previous.Message == rolling.Message) {
+		return
+	}
+	r.recorder.Event(set, corev1.EventTypeWarning, rolling.Reason, rolling.Message)
 }

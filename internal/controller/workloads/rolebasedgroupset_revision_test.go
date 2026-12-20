@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1315,6 +1316,64 @@ func revisionTestMarkReady(t *testing.T, r *RoleBasedGroupSetReconciler, child *
 	require.NoError(t, r.client.Status().Update(context.Background(), child))
 }
 
+func TestRecreateGroupSetPreservesReadyChildWithInvalidRoleRollout(t *testing.T) {
+	ctx := context.Background()
+	current := &groupSetRevision{name: "old", template: revisionTestTemplate(nil)}
+	set := revisionTestRollingSet(1, current)
+	set.Generation = 2
+	set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+	child := revisionTestReadyChild(set, 0, current)
+	set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
+		Type:          workloadsv1alpha2.RollingUpdateStrategyType,
+		RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: ptr.To(intstr.FromInt(1))},
+	}
+	r, _ := revisionTestRollingReconciler(t, set, child)
+	recorder := record.NewFakeRecorder(5)
+	r.recorder = recorder
+	key := client.ObjectKeyFromObject(set)
+	for range 2 {
+		result, err := r.reconcileRollingGroupSet(ctx, key)
+		require.NoError(t, err)
+		require.Equal(t, child.UID, revisionTestGetChild(t, r, set, 0).UID)
+		require.True(t, result.IsZero())
+		require.NoError(t, r.client.Get(ctx, key, set))
+		require.Equal(t, int32(1), set.Status.ReadyReplicas)
+		require.True(t, meta.IsStatusConditionTrue(set.Status.Conditions, "Ready"))
+		rolling := meta.FindStatusCondition(set.Status.Conditions, "Rolling")
+		require.NotNil(t, rolling)
+		require.Equal(t, metav1.ConditionFalse, rolling.Status)
+		require.Equal(t, "InvalidGroupTemplate", rolling.Reason)
+		require.Equal(t, set.Generation, rolling.ObservedGeneration)
+		require.Contains(t, rolling.Message, "partition: 1 must be less than replicas 1")
+		require.NotEqual(t, set.Status.CurrentRevision, set.Status.UpdateRevision)
+	}
+	require.Len(t, recorder.Events, 1)
+	require.Contains(t, <-recorder.Events, "Warning InvalidGroupTemplate")
+
+	set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy.RollingUpdate.Partition = ptr.To(intstr.FromInt(0))
+	require.NoError(t, r.client.Update(ctx, set))
+	_, err := r.reconcileRollingGroupSet(ctx, key)
+	require.NoError(t, err)
+	require.True(t, apierrors.IsNotFound(r.client.Get(ctx, client.ObjectKeyFromObject(child), child)),
+		"a valid Recreate must resume replacement")
+}
+
+func TestRecreateGroupSetInvalidRoleRolloutAllowsScaleToZero(t *testing.T) {
+	ctx := context.Background()
+	current := &groupSetRevision{name: "old", template: revisionTestTemplate(nil)}
+	set := revisionTestRollingSet(0, current)
+	set.Spec.RolloutStrategy.Type = workloadsv1alpha2.RecreateStrategyType
+	child := revisionTestReadyChild(set, 0, current)
+	set.Spec.GroupTemplate.Spec.Roles[0].RolloutStrategy = &workloadsv1alpha2.RolloutStrategy{
+		Type:          workloadsv1alpha2.RollingUpdateStrategyType,
+		RollingUpdate: &workloadsv1alpha2.RollingUpdate{Partition: ptr.To(intstr.FromInt(1))},
+	}
+	r, _ := revisionTestRollingReconciler(t, set, child)
+	_, err := r.reconcileRollingGroupSet(ctx, client.ObjectKeyFromObject(set))
+	require.NoError(t, err)
+	require.True(t, apierrors.IsNotFound(r.client.Get(ctx, client.ObjectKeyFromObject(child), child)))
+}
+
 func TestGroupSetLegacyRevisionUpgradeConvergesOnce(t *testing.T) {
 	for _, strategy := range []workloadsv1alpha2.GroupUpdateStrategyType{workloadsv1alpha2.RecreateStrategyType, workloadsv1alpha2.InPlaceUpdateStrategyType} {
 		t.Run(string(strategy), func(t *testing.T) {
@@ -1883,7 +1942,7 @@ func TestSyncRollingGroupSet_InPlaceUpdateIgnoresStoredSurge(t *testing.T) {
 							assert.Less(t, index, 3, "only base ordinals may exist")
 							assert.Equal(t, types.UID("original-"+child.Name), child.UID)
 						}
-						require.NoError(t, r.updateRollingGroupSetStatus(context.Background(), set, children, current, update, limits))
+						require.NoError(t, r.updateRollingGroupSetStatus(context.Background(), set, children, current, update, limits, nil))
 						assert.Equal(t, int32(3), set.Status.Replicas)
 						assert.Equal(t, ready, set.Status.ReadyReplicas)
 						assert.Equal(t, int32(3)-updated, set.Status.CurrentReplicas)
@@ -2193,7 +2252,7 @@ func TestSyncRollingGroupSet_StrategiesRecoverMissingOrdinals(t *testing.T) {
 			assert.Equal(t, "3", storedSet.Annotations[groupSetReplicasAnnotation])
 			limits, err := resolveGroupSetRollout(set)
 			require.NoError(t, err)
-			require.NoError(t, r.updateRollingGroupSetStatus(context.Background(), set, children, current, update, limits))
+			require.NoError(t, r.updateRollingGroupSetStatus(context.Background(), set, children, current, update, limits, nil))
 			assert.Equal(t, int32(3), set.Status.Replicas)
 			assert.Equal(t, int32(1), set.Status.ReadyReplicas)
 			assert.Equal(t, int32(2), set.Status.CurrentReplicas)
