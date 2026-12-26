@@ -410,9 +410,11 @@ Port allocation supports two scopes, controlled by the `scope` parameter:
 | Scope | Description | Use Case |
 | --- | --- | --- |
 | `PodScoped` | Each Pod receives an independent port value | Multiple Pods of the same component need different ports (hostNetwork scenarios) |
-| `RoleScoped` | All Pods within a role share the same port value | Role exposes a unified port externally (inter-component communication) |
+| `RoleScoped` | All replicas of the same component in a RoleInstanceSet share a port value | Role exposes a unified port externally (inter-component communication) |
 
-Ports are injected when Pods are created. A new `RoleScoped` value reaches existing workloads only when Pods are rebuilt.
+Omitting `scope` selects `PodScoped`. With allocation enabled, both directly created and RBG-managed RoleInstanceSets save shared ports in their own annotations. If a worker already has `worker.http=31001`, adding a shared RPC port creates `worker.rpc` and keeps HTTP on 31001.
+
+The set can restore a missing or invalid annotation from consistent values on its RoleInstances. If valid records disagree, check the set’s `Progressing` condition and reconcile the conflicting values before replacement. Repairing annotations leaves running Pods in place. New environment variables and container ports take effect when Pods are created.
 
 With `RecreatePod`, changing the port allocator annotation replaces the RoleInstance and its Pods. When the configuration is unchanged, a missing or invalid assignment on the RoleInstance blocks a Pod-affecting spec move until corrected. Under `InPlaceIfPossible`, an allocator edit alone does not force replacement or trigger this reuse check.
 

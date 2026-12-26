@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -42,11 +43,12 @@ import (
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statefulmode"
 	"sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode"
 	"sigs.k8s.io/rbgs/pkg/utils"
+	"sigs.k8s.io/rbgs/pkg/utils/fieldindex"
 )
 
 type RoleInstanceSetReconciler struct {
-	statelessMode reconcile.Reconciler
-	statefulMode  reconcile.Reconciler
+	statelessMode reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
+	statefulMode  reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
 	client        client.Client
 	apiReader     client.Reader
 	recorder      record.EventRecorder
@@ -58,8 +60,8 @@ func NewRoleInstanceSetReconciler(mgr ctrl.Manager) (*RoleInstanceSetReconciler,
 		return nil, fmt.Errorf("create stateful-mode RoleInstanceSet reconciler: %w", err)
 	}
 	return &RoleInstanceSetReconciler{
-		statelessMode: statelessmode.NewReconciler(mgr),
-		statefulMode:  statefulMode,
+		statelessMode: statelessmode.NewReconciler(mgr).ReconcileSet,
+		statefulMode:  statefulMode.ReconcileSet,
 		client:        mgr.GetClient(),
 		apiReader:     mgr.GetAPIReader(),
 		recorder:      mgr.GetEventRecorderFor("roleinstanceset-controller"),
@@ -88,28 +90,35 @@ func (r *RoleInstanceSetReconciler) Reconcile(ctx context.Context, request recon
 		return reconcile.Result{}, err
 	}
 
-	// Clean up RoleInstances that belong to a different pattern than the current one.
-	// This handles the case where the pattern annotation is changed (stateful ↔ stateless),
-	// leaving behind instances from the old pattern that the new reconciler won't manage.
-	if requeue, err := r.cleanupStaleInstances(ctx, set); err != nil {
-		return reconcile.Result{}, err
-	} else if requeue {
-		return reconcile.Result{RequeueAfter: time.Second}, nil
-	}
-
-	// Dispatch based on the role instance pattern annotation
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
+	var backend reconcile.TypedFunc[*v1alpha2.RoleInstanceSet]
 	switch pattern {
 	case constants.StatelessPattern:
-		return r.statelessMode.Reconcile(ctx, request)
+		backend = r.statelessMode
 	case constants.StatefulPattern, "":
-		// Empty pattern defaults to stateful mode as the default behavior
-		return r.statefulMode.Reconcile(ctx, request)
+		backend = r.statefulMode
 	default:
 		err := fmt.Errorf("unknown role instance pattern %q", pattern)
 		r.recorder.Event(set, corev1.EventTypeWarning, "UnknownRoleInstancePattern", err.Error())
 		return reconcile.Result{}, err
 	}
+	instances, err := r.ownedInstances(ctx, set)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	changed, err := r.reconcileRolePorts(ctx, set, instances)
+	if err != nil && (set.Spec.Replicas == nil || *set.Spec.Replicas != 0) {
+		return reconcile.Result{}, r.reportPortError(ctx, set, instances, err)
+	}
+	if changed {
+		return reconcile.Result{}, nil
+	}
+	if requeue, err := r.cleanupStaleInstances(ctx, set, instances); err != nil {
+		return reconcile.Result{}, err
+	} else if requeue {
+		return reconcile.Result{RequeueAfter: time.Second}, nil
+	}
+	return backend(ctx, set)
 }
 
 const invalidCommittedOrdinalsReason = "InvalidCommittedOrdinals"
@@ -178,6 +187,7 @@ func (r *RoleInstanceSetReconciler) validateCommittedMembership(ctx context.Cont
 		if err := r.client.Status().Patch(ctx, updated, client.MergeFromWithOptions(set, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
+		*set = *updated
 	}
 	return validationErr
 }
@@ -199,31 +209,35 @@ func committedMembershipBlockerReported(set *v1alpha2.RoleInstanceSet, cause err
 	return progressing && degraded && set.Status.ObservedGeneration == set.Generation
 }
 
-// cleanupStaleInstances lists all RoleInstances owned by the set and deletes those
-// that don't belong to the current pattern. Returns true if any instance was deleted
-// (caller should requeue to wait for deletion and let the new reconciler create fresh instances).
-func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) (bool, error) {
+func (r *RoleInstanceSetReconciler) ownedInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet) ([]*v1alpha2.RoleInstance, error) {
+	// Stateless instances need not match the set selector. A selector-only
+	// lookup could lose the last copy of a shared assignment.
+	instanceList := &v1alpha2.RoleInstanceList{}
+	if err := r.client.List(ctx, instanceList, client.InNamespace(set.Namespace),
+		client.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(set.UID)}); err != nil {
+		return nil, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
+	}
+
+	owned := make([]*v1alpha2.RoleInstance, 0, len(instanceList.Items))
+	for i := range instanceList.Items {
+		instance := &instanceList.Items[i]
+		if metav1.IsControlledBy(instance, set) {
+			owned = append(owned, instance)
+		}
+	}
+	return owned, nil
+}
+
+// Wait for instances from the previous pattern to disappear before dispatch.
+func (r *RoleInstanceSetReconciler) cleanupStaleInstances(ctx context.Context, set *v1alpha2.RoleInstanceSet, instances []*v1alpha2.RoleInstance) (bool, error) {
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
 		return false, err
 	}
-
-	instanceList := &v1alpha2.RoleInstanceList{}
-	if err := r.client.List(ctx, instanceList,
-		client.InNamespace(set.Namespace),
-		client.MatchingLabelsSelector{Selector: selector},
-	); err != nil {
-		return false, roleinstanceset.ReportSetDegradedObservationError(ctx, r.client, set, err)
-	}
-
 	pattern := constants.InstancePatternType(set.Annotations[constants.RoleInstancePatternKey])
 	var deleted bool
-	for i := range instanceList.Items {
-		instance := &instanceList.Items[i]
-		if !metav1.IsControlledBy(instance, set) {
-			continue
-		}
-		if instanceBelongsToPattern(instance, set, pattern) {
+	for _, instance := range instances {
+		if !selector.Matches(labels.Set(instance.Labels)) || instanceBelongsToPattern(instance, set, pattern) {
 			continue
 		}
 		klog.InfoS("Deleting stale RoleInstance from different pattern", "instanceSet", klog.KObj(set), "instance", klog.KObj(instance), "currentPattern", pattern)

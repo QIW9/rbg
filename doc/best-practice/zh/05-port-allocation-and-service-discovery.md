@@ -406,9 +406,11 @@ controller:
 | 作用域 | 说明 | 适用场景 |
 | --- | --- | --- |
 | `PodScoped` | 每个 Pod 分配独立的端口值 | 同一组件的多个 Pod 需要不同端口（hostNetwork 场景） |
-| `RoleScoped` | 角色内所有 Pod 共享同一个端口值 | 角色对外暴露统一端口（组件间通信） |
+| `RoleScoped` | 同一个 RoleInstanceSet 中，同名组件的所有副本共享一个端口值 | 角色对外暴露统一端口（组件间通信） |
 
-端口在创建 Pod 时注入。新的 `RoleScoped` 值只有在重建 Pod 后才会生效。
+省略 `scope` 时默认为 `PodScoped`。启用端口分配后，直接创建的 RoleInstanceSet 和 RBG 托管的 RoleInstanceSet 都会在自身的注解中保存共享端口。假设 worker 已有 `worker.http=31001`，追加共享 RPC 端口时，控制器会新增 `worker.rpc`，HTTP 仍用 31001。
+
+如果注解丢失或无效，控制器可以从已有 RoleInstance 的一致记录中恢复端口。如果多份有效记录互相冲突，请查看 RoleInstanceSet 的 `Progressing` 条件，在替换前修正冲突值。修复注解不会重启运行中的 Pod。新增环境变量和容器端口在创建 Pod 时生效。
 
 使用 `RecreatePod` 时，修改端口分配注解会替换 RoleInstance 及其 Pod。配置不变时，如果 RoleInstance 上的端口分配记录缺失或无效，影响 Pod 的规格原地更新会暂停，直到分配记录修复。使用 `InPlaceIfPossible` 时，仅修改端口分配注解不会强制替换 RoleInstance，也不会触发上述端口复用检查。
 

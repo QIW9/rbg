@@ -48,7 +48,7 @@ import (
 	utilclient "sigs.k8s.io/rbgs/pkg/utils/client"
 )
 
-func NewReconciler(mgr ctrl.Manager) reconcile.Reconciler {
+func NewReconciler(mgr ctrl.Manager) *ReconcileInstanceSet {
 	recorder := mgr.GetEventRecorderFor("instanceset-controller")
 	c := utilclient.NewClientWithUserAgent(mgr, "roleinstanceset")
 	return &ReconcileInstanceSet{
@@ -81,11 +81,27 @@ type ReconcileInstanceSet struct {
 // Reconcile reads that state of the cluster for a InstanceSet object and makes changes based on the state read
 // and what is in the InstanceSet.Spec
 func (r *ReconcileInstanceSet) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
-	klog.Infof("Start syncing InstanceSet %s", request.String())
-	return r.doReconcile(ctx, request)
+	// Fetch the requested InstanceSet
+	set := &workloadsv1alpha2.RoleInstanceSet{}
+	err := r.Get(ctx, request.NamespacedName, set)
+	if err != nil {
+		if errors.IsNotFound(err) {
+			// Object not found, return.  Created objects are automatically garbage collected.
+			// For additional cleanup logic use finalizers.
+			klog.V(3).Infof("InstanceSet %s has been deleted.", request)
+			utils.ScaleExpectations.DeleteExpectations(request.String())
+			return reconcile.Result{}, nil
+		}
+		return reconcile.Result{}, err
+	}
+
+	return r.ReconcileSet(ctx, set)
 }
 
-func (r *ReconcileInstanceSet) doReconcile(ctx context.Context, request reconcile.Request) (res reconcile.Result, retErr error) {
+// ReconcileSet consumes the same snapshot that passed the shared preflight.
+func (r *ReconcileInstanceSet) ReconcileSet(ctx context.Context, set *workloadsv1alpha2.RoleInstanceSet) (res reconcile.Result, retErr error) {
+	request := client.ObjectKeyFromObject(set)
+	klog.Infof("Start syncing InstanceSet %s", request.String())
 	startTime := time.Now()
 	defer func() {
 		if retErr == nil {
@@ -100,20 +116,6 @@ func (r *ReconcileInstanceSet) doReconcile(ctx context.Context, request reconcil
 		// clean the duration store
 		_ = utils.DurationStore.Pop(request.String())
 	}()
-
-	// Fetch the requested InstanceSet
-	set := &workloadsv1alpha2.RoleInstanceSet{}
-	err := r.Get(context.TODO(), request.NamespacedName, set)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			// Object not found, return.  Created objects are automatically garbage collected.
-			// For additional cleanup logic use finalizers.
-			klog.V(3).Infof("InstanceSet %s has been deleted.", request)
-			utils.ScaleExpectations.DeleteExpectations(request.String())
-			return reconcile.Result{}, nil
-		}
-		return reconcile.Result{}, err
-	}
 
 	setControl := core.New(set)
 	if setControl.IsInitializing() {

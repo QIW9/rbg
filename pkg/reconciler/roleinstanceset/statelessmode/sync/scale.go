@@ -91,8 +91,8 @@ func (rc *realControl) Scale(
 		klog.V(3).Infof("InstanceSet %s begin to scale out %d instances including %d (current rev)",
 			controllerKey, expectedCreations, expectedCurrentCreations)
 
-		if diffRes.useSurge > 0 {
-			if err := validateSurgePorts(currentSet, updateSet, expectedCreations, expectedCurrentCreations); err != nil {
+		if diffRes.useSurge > 0 || portallocator.IsEnabled() {
+			if err := validateCreationPorts(currentSet, updateSet, expectedCreations, expectedCurrentCreations); err != nil {
 				return false, err
 			}
 		}
@@ -170,7 +170,7 @@ func (rc *realControl) Scale(
 
 // A surge can displace a serving member via scale-in without passing through
 // updateInstance. Check only revisions from which this batch creates members.
-func validateSurgePorts(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, total, current int) error {
+func validateCreationPorts(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, total, current int) error {
 	if current > 0 {
 		if err := portallocator.ValidateReplacementPorts(currentSet); err != nil {
 			return err

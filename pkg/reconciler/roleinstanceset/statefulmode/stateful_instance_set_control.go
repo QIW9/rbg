@@ -517,13 +517,8 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 			condemned = append(condemned, instances[i])
 		}
 	}
-	// Fill empty in-range slots. ord < partition uses currentRev (per
-	// newVersionedInstance), the rest get updateRev — including surge slots.
-	for ord := topo.startOrdinal; ord < topo.endOrdinal; ord++ {
-		idx := ord - topo.startOrdinal
-		if replicas[idx] == nil {
-			replicas[idx] = newVersionedInstance(currentSet, updateSet, currentRevision.Name, updateRevision.Name, topo.ordinal(ord), ord)
-		}
+	if err := fillMissingReplicas(replicas, topo, currentSet, updateSet, currentRevision.Name, updateRevision.Name); err != nil {
+		return &status, err
 	}
 	sort.Sort(descendingOrdinal(condemned))
 	_, firstUnhealthyInstance := countUnhealthy(replicas, condemned)
@@ -601,6 +596,28 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 		status.CurrentRevision = updateRevision.Name
 	}
 	return &status, nil
+}
+
+func fillMissingReplicas(replicas []*workloadsv1alpha2.RoleInstance, topo topology,
+	currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string,
+) error {
+	// The preflight checked the desired template. A partition can still
+	// create from a previous revision with different ports.
+	checkPrevious := portallocator.IsEnabled() && currentSet.DeletionTimestamp == nil && currentRevision != updateRevision
+	for i, replica := range replicas {
+		if replica != nil {
+			continue
+		}
+		position := i + topo.startOrdinal
+		if checkPrevious && position < topo.partition {
+			if err := portallocator.ValidateReplacementPorts(currentSet); err != nil {
+				return err
+			}
+			checkPrevious = false
+		}
+		replicas[i] = newVersionedInstance(currentSet, updateSet, currentRevision, updateRevision, topo.ordinal(position), position)
+	}
+	return nil
 }
 
 func inheritedRolloutReplacementState(

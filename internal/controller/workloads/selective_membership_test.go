@@ -148,14 +148,14 @@ func TestStatelessCommittedRecordBlocksCleanupAndDispatch(t *testing.T) {
 			statefulCalls, statelessCalls := 0, 0
 			r := &RoleInstanceSetReconciler{
 				client: c, recorder: recorder,
-				statefulMode: reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+				statefulMode: func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
 					statefulCalls++
 					return reconcile.Result{}, nil
-				}),
-				statelessMode: reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+				},
+				statelessMode: func(context.Context, *workloadsv1alpha2.RoleInstanceSet) (reconcile.Result, error) {
 					statelessCalls++
 					return reconcile.Result{}, nil
-				}),
+				},
 			}
 			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(set)})
 			const message = "committed skip ordinals require Stateful mode"

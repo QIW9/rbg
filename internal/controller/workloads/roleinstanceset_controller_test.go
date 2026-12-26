@@ -39,6 +39,9 @@ import (
 
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	apply "sigs.k8s.io/rbgs/client-go/applyconfiguration/workloads/v1alpha2"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+	"sigs.k8s.io/rbgs/pkg/utils/fieldindex"
 )
 
 // TestValidateCommittedMembershipReplacesProgressing covers the KEP-502 condition
@@ -578,13 +581,18 @@ func TestCleanupStaleInstances(t *testing.T) {
 				objs = append(objs, inst)
 			}
 
-			c := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objs...).Build()
+			c := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objs...).
+				WithIndex(&workloadsv1alpha2.RoleInstance{}, fieldindex.IndexNameForOwnerRefUID, func(obj client.Object) []string {
+					return []string{string(metav1.GetControllerOf(obj).UID)}
+				}).Build()
 			r := &RoleInstanceSetReconciler{
 				client:   c,
 				recorder: record.NewFakeRecorder(0),
 			}
 
-			requeue, err := r.cleanupStaleInstances(context.Background(), set)
+			instances, err := r.ownedInstances(t.Context(), set)
+			require.NoError(t, err)
+			requeue, err := r.cleanupStaleInstances(t.Context(), set, instances)
 			if err != nil {
 				t.Fatalf("cleanupStaleInstances() error = %v", err)
 			}
@@ -613,6 +621,87 @@ func TestCleanupStaleInstances(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestPersistRolePorts(t *testing.T) {
+	requests := portallocator.RolePortRequests{"worker": {"worker.http", "worker.rpc"}}
+	newSet := func() *workloadsv1alpha2.RoleInstanceSet {
+		return &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{
+			Name: "workers", Namespace: "default", UID: "set-uid", ResourceVersion: "23",
+			Annotations: map[string]string{"worker.http": "32001", "worker.old": "32002", "team": "serve"},
+			ManagedFields: []metav1.ManagedFieldsEntry{{
+				Manager: portallocator.RolePortFieldManager, Operation: metav1.ManagedFieldsOperationApply,
+				FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:annotations":{"f:worker.old":{}}}}`)},
+			}},
+		}}
+	}
+	external := metav1.ManagedFieldsEntry{Manager: "external", Operation: metav1.ManagedFieldsOperationApply,
+		FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:annotations":{"f:worker.rpc":{}}}}`)}}
+	for _, tc := range []struct {
+		name                            string
+		legacy, invalid, blocked, stale bool
+	}{
+		{name: "retain an earlier revision without claiming a preset", stale: true},
+		{name: "repair a damaged value", invalid: true},
+		{name: "do not take a key from another apply manager", invalid: true, blocked: true},
+		{name: "handoff survives an unrelated blocked repair", legacy: true, invalid: true, blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := newSet()
+			want := map[string]string{"worker.old": "32002"}
+			if tc.legacy {
+				set.ManagedFields = append(set.ManagedFields, metav1.ManagedFieldsEntry{Manager: "rbg", Operation: metav1.ManagedFieldsOperationUpdate,
+					FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:annotations":{"f:worker.http":{},"f:team":{}}}}`)}})
+				want["worker.http"] = "32001"
+			}
+			if tc.invalid {
+				set.Annotations["worker.rpc"] = "invalid"
+			}
+			if tc.blocked {
+				set.ManagedFields = append(set.ManagedFields, external)
+			} else {
+				want["worker.rpc"] = "31001"
+			}
+			calls := 0
+			c := fake.NewClientBuilder().WithScheme(newTestScheme()).WithInterceptorFuncs(interceptor.Funcs{
+				Apply: func(_ context.Context, _ client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+					calls++
+					options := (&client.ApplyOptions{}).ApplyOptions(opts)
+					require.Equal(t, portallocator.RolePortFieldManager, options.FieldManager)
+					require.Equal(t, tc.invalid && !tc.blocked, ptr.Deref(options.Force, false))
+					config := obj.(*apply.RoleInstanceSetApplyConfiguration)
+					require.Equal(t, set.UID, *config.UID)
+					require.Equal(t, set.ResourceVersion, *config.ResourceVersion)
+					require.Nil(t, config.Spec)
+					require.Equal(t, want, config.Annotations)
+					if tc.stale {
+						return apierrors.NewConflict(workloadsv1alpha2.GroupVersion.WithResource("roleinstancesets").GroupResource(), set.Name, errors.New("stale"))
+					}
+					return nil
+				},
+			}).Build()
+			r := &RoleInstanceSetReconciler{client: c}
+			original := set.DeepCopy()
+			err := r.persistRolePorts(t.Context(), set, requests, map[string]string{"worker.rpc": "31001"})
+			switch {
+			case tc.stale:
+				require.True(t, apierrors.IsConflict(err))
+			case tc.blocked:
+				require.ErrorContains(t, err, "external")
+			default:
+				require.NoError(t, err)
+			}
+			require.Equal(t, original, set)
+			if tc.legacy || !tc.blocked {
+				require.Equal(t, 1, calls)
+			} else {
+				require.Zero(t, calls)
+			}
+			calls = 0
+			require.NoError(t, r.persistRolePorts(t.Context(), newSet(), portallocator.RolePortRequests{"worker": {"worker.http", "worker.old"}}, nil))
+			require.Zero(t, calls)
 		})
 	}
 }
